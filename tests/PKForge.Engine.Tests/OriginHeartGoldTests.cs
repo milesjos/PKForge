@@ -17,16 +17,32 @@ public sealed class OriginHeartGoldTests
 {
     private const string SampleFile = "romhacks/batch-2026-11-12/loose/Pokemon - Origin HeartGold Version.sav";
 
-    private static string? Local(string relative)
+    private static string? TestData()
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
         while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "PKForge.sln")))
             directory = directory.Parent;
-        var path = directory is null ? null : Path.Combine(directory.FullName, ".local-testdata", relative);
+        return directory is null ? null : Path.Combine(directory.FullName, ".local-testdata");
+    }
+
+    private static string? Local(string relative)
+    {
+        var path = TestData() is { } root ? Path.Combine(root, relative) : null;
         return path is not null && File.Exists(path) ? path : null;
     }
 
     private static byte[]? Sample() => Local(SampleFile) is { } path ? File.ReadAllBytes(path) : null;
+
+    /// <summary>The sample and any other Origin HeartGold saves under .local-testdata/romhacks/origin-heartgold/,
+    /// for checks that hold on every save rather than on the sample's own values.</summary>
+    private static IEnumerable<(string Name, byte[] Bytes)> EverySave()
+    {
+        if (Sample() is { } sample) yield return (SampleFile, sample);
+        var folder = TestData() is { } root ? Path.Combine(root, "romhacks", "origin-heartgold") : null;
+        if (folder is null || !Directory.Exists(folder)) yield break;
+        foreach (var path in Directory.EnumerateFiles(folder, "*.sav").Order())
+            yield return (Path.GetFileName(path), File.ReadAllBytes(path));
+    }
 
     private static OriginHeartGoldEngineSession Open(byte[] bytes) => new(bytes, "Origin HeartGold");
 
@@ -178,6 +194,36 @@ public sealed class OriginHeartGoldTests
         // The growth rates the boxed levels come from give each party Pokémon its stored level.
         foreach (var mon in records.Where(m => m.Party))
             Assert.Equal(mon.StoredLevel, OriginHeartGoldData.LevelFor(mon.Species, mon.Experience));
+    }
+
+    // The party stats the game stored are the evidence that the ROM's tables and the stat
+    // formula are the game's: stat editing rewrites those bytes from the same computation.
+    [Fact]
+    public void EveryPartyPokemonStoresTheStatsTheRomsBaseStatsGive()
+    {
+        foreach (var (name, bytes) in EverySave())
+        {
+            var layout = Parse(bytes)!;
+            var general = layout.General;
+            for (var slot = 0; slot < Math.Min((int)bytes[general + PartyCountOffset], 6); slot++)
+            {
+                var mon = new OriginHeartGoldMon(bytes.AsSpan(general + PartyOffset + slot * PartySize, PartySize));
+                if (mon.IsEmpty || mon.IsEgg) continue;
+                Assert.Equal(mon.StoredLevel, OriginHeartGoldData.LevelFor(mon.Species, mon.Experience));
+                var stats = OriginHeartGoldData.ComputeStats(mon.Species, mon.Form, mon.StoredLevel, mon.Nature, mon.Ivs, mon.Evs);
+                Assert.True(stats is not null && stats.SequenceEqual(mon.PartyStats),
+                    $"{name} party {slot + 1} ({OriginHeartGoldData.SpeciesName(mon.Species)}): stored {string.Join("/", mon.PartyStats)}, computed {string.Join("/", stats ?? [])}");
+            }
+        }
+    }
+
+    [Fact]
+    public void BaseStatsAreTheHacksOwn()
+    {
+        // Pikachu and Sylveon are among the species the hack buffed; Mew kept its 100s.
+        Assert.Equal(new BaseStats(40, 60, 50, 60, 50, 110), OriginHeartGoldData.BaseStatsOf((int)Species.Pikachu));
+        Assert.Equal(new BaseStats(95, 65, 70, 110, 130, 65), OriginHeartGoldData.BaseStatsOf((int)Species.Sylveon));
+        Assert.Equal(new BaseStats(100, 100, 100, 100, 100, 100), OriginHeartGoldData.BaseStatsOf((int)Species.Mew));
     }
 
     [Fact]
