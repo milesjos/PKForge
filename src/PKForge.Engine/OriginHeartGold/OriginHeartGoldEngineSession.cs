@@ -12,23 +12,21 @@ namespace PKForge.Engine.OriginHeartGold;
 ///
 /// What it writes is only what has been proven on the real save to survive a reopen with
 /// valid CRCs, and only bytes whose meaning is the retail one: a Pokémon's nickname,
-/// friendship, and (boxed Pokémon) IVs and EVs; moving, swapping, copying and releasing
+/// friendship, level, IVs and EVs (a party Pokémon's stats recomputed from the hack's own
+/// base stats, Data/README.md); moving, swapping, copying and releasing
 /// Pokémon between box slots; the trainer's name and money; play time. Every write goes to
 /// the current copy of the touched block, with its CRC recomputed; the backup partition is
 /// never touched. A box edit marks every box changed (the retail HGSS rule PKHeX also follows)
 /// so the game rewrites the whole PC on its next save instead of only the boxes it changed.
 ///
 /// Everything else is read-only, with the reason given when an edit asks for it: the hack's
-/// base stats, learnsets, move PP and item tables are not public, so species, level, moves,
-/// held item, nature, shininess, ability and party stats are never rewritten. The ability
+/// learnsets, move PP and item tables are not read, so species, moves, held item, nature,
+/// shininess and ability are never rewritten. The ability
 /// slot byte (0x15) and the ability id (0x42) are both kept exactly as stored.
 /// </summary>
 internal sealed class OriginHeartGoldEngineSession : ISaveEngineSession
 {
     internal const string GameName = "Origin HeartGold";
-
-    private const string StatsReason =
-        "Origin HeartGold reworked base stats, growth and learnsets and does not publish them, so PKForge cannot recompute what this would change";
 
     private readonly byte[] _originalBytes;
     private readonly byte[] _data;
@@ -142,8 +140,7 @@ internal sealed class OriginHeartGoldEngineSession : ISaveEngineSession
                 [0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0], false, 0, string.Empty);
         var moves = mon.Moves;
         var level = LevelOf(mon);
-        // Boxed Pokémon carry no stats, and the hack's base stats are not public: none are invented.
-        var stats = mon.Party ? mon.PartyStats : null;
+        var stats = mon.Party ? mon.PartyStats : OriginHeartGoldData.ComputeStats(mon.Species, mon.Form, level, mon.Nature, mon.Ivs, mon.Evs);
         return new EntityDetail(
             box, slot, false,
             mon.Species, OriginHeartGoldData.SpeciesName(mon.Species), mon.Form,
@@ -171,7 +168,9 @@ internal sealed class OriginHeartGoldEngineSession : ISaveEngineSession
         // Refuse first, write nothing: the editor echoes every field, so only real changes count.
         var moves = mon.Moves;
         if (edit.Species is { } species && species != mon.Species) throw ReadOnly("The species");
-        if (edit.Level is { } level && level != LevelOf(mon)) throw ReadOnly("The level", StatsReason);
+        // Only a changed level rewrites EXP: the editor echoes every field, and snapping EXP
+        // to the level's floor on a no-op save would erase progress toward the next level.
+        var wantedLevel = edit.Level is { } level && Math.Clamp(level, 1, 100) != LevelOf(mon) ? Math.Clamp(level, 1, 100) : (int?)null;
         if (edit.Nature is { } nature && nature != mon.Nature) throw ReadOnly("The nature", "in this game it is derived from the Pokémon's PID, which also sets its shininess and data order");
         if (edit.Ability is { } ability && ability != mon.AbilityId) throw ReadOnly("The ability", "the hack keeps an ability slot and an ability id of its own, and its ability table is not public");
         if (edit.HeldItem is { } item && item != mon.HeldItem) throw ReadOnly("The held item", "the hack's item table is not public, so PKForge cannot tell which items it has");
@@ -185,8 +184,8 @@ internal sealed class OriginHeartGoldEngineSession : ISaveEngineSession
         if (edit.Gender is { } gender && gender != mon.Gender) throw ReadOnly("The gender");
         var ivsChanged = edit.IVs is { Count: 6 } ivs && !ivs.SequenceEqual(mon.Ivs);
         var evsChanged = edit.EVs is { Count: 6 } evs && !evs.SequenceEqual(mon.Evs);
-        if ((ivsChanged || evsChanged) && mon.Party)
-            throw ReadOnly("IVs and EVs of a party Pokémon", "its stored stats would have to be recomputed from the hack's base stats, which are not public. Edit them while it is in a box");
+        if ((wantedLevel is not null || ivsChanged || evsChanged) && !OriginHeartGoldData.HasBaseStats(mon.Species, mon.Form))
+            throw ReadOnly("The level, IVs and EVs of this species", "PKForge has no base stats for it");
 
         if (edit.Nickname is { Length: > 0 } typedNickname && typedNickname != mon.Nickname)
             edit = edit with { Nickname = NameCharset.FitGen4(typedNickname, 10, NameField.Nickname, mon.Language) };
@@ -212,8 +211,28 @@ internal sealed class OriginHeartGoldEngineSession : ISaveEngineSession
             mon.Evs = [.. edit.EVs!.Select(v => Math.Clamp(v, 0, 255))];
             changed = true;
         }
+        if (wantedLevel is { } newLevel)
+        {
+            mon.Experience = OriginHeartGoldData.ExperienceAt(mon.Species, newLevel);
+            changed = true;
+        }
+        if (mon.Party && (wantedLevel is not null || ivsChanged || evsChanged))
+            RecomputePartyTail(mon, wantedLevel ?? mon.StoredLevel);
         if (changed)
             Store(box, slot, mon);
+    }
+
+    /// <summary>Rewrites a party Pokémon's level and stats the way the game's CalcMonStats
+    /// does, so the game shows the edit at once instead of at its next level-up.</summary>
+    private static void RecomputePartyTail(OriginHeartGoldMon mon, int level)
+    {
+        var stats = OriginHeartGoldData.ComputeStats(mon.Species, mon.Form, level, mon.Nature, mon.Ivs, mon.Evs)!;
+        var oldMaxHp = mon.PartyStats[0];
+        // A fainted Pokémon stays fainted; otherwise it keeps the damage it had taken.
+        if (mon.CurrentHp != 0)
+            mon.CurrentHp = Math.Clamp(mon.CurrentHp + stats[0] - oldMaxHp, 1, stats[0]);
+        mon.StoredLevel = level;
+        mon.PartyStats = stats;
     }
 
     private void RequireWritable(int box)
