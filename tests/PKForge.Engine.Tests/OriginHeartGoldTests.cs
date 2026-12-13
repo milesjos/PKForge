@@ -150,7 +150,7 @@ public sealed class OriginHeartGoldTests
         Assert.Equal(95, onix.Species);
         Assert.Equal("Orochimaru", onix.Nickname);
         Assert.Equal((int)Ability.Sturdy, onix.Ability);
-        Assert.Null(onix.Stats); // no base stats are invented for a boxed Pokémon
+        Assert.Equal(OriginHeartGoldData.ComputeStats(95, 0, onix.Level, onix.Nature, onix.IVs, onix.EVs), onix.Stats);
         var magikarp = session.ReadEntity(0, 0);
         Assert.Equal(129, magikarp.Species);
         Assert.Equal(10, magikarp.Level);
@@ -297,6 +297,79 @@ public sealed class OriginHeartGoldTests
     }
 
     [Fact]
+    public void PartyLevelIvAndEvEditsRecomputeTheStoredStats()
+    {
+        foreach (var (name, bytes) in EverySave())
+        {
+            var layout = Parse(bytes)!;
+            var partyStart = layout.General + PartyOffset;
+            var before = new OriginHeartGoldMon(bytes.AsSpan(partyStart, PartySize));
+            var level = Math.Min(before.StoredLevel + 7, 100);
+            int[] ivs = [31, 30, 29, 28, 27, 26];
+            int[] evs = [4, 252, 0, 0, 0, 252];
+            byte[] written;
+            using (var session = Open(bytes))
+            {
+                session.ApplyEdit(-1, 0, new EntityEdit(Level: level, IVs: ivs, EVs: evs));
+                written = session.Serialize().ToArray();
+            }
+
+            // Only the party slot and the general block's CRC changed, in the current copy.
+            Assert.True(Parse(written) is { } after && after == layout, name);
+            var changed = Enumerable.Range(0, FileSize).Where(i => written[i] != bytes[i]).ToList();
+            Assert.All(changed, i => Assert.True(
+                i - partyStart is >= 0 and < PartySize
+                    || i >= layout.General + GeneralSize - 2 && i < layout.General + GeneralSize, $"{name}: byte 0x{i:X} changed"));
+            Assert.Null(new SaveEngine().CheckWriteSafety(bytes, written, new WriteScope([new SlotRef(-1, 0)])));
+
+            var mon = new OriginHeartGoldMon(written.AsSpan(partyStart, PartySize));
+            Assert.Equal(level, mon.StoredLevel);
+            Assert.Equal(level, OriginHeartGoldData.LevelFor(mon.Species, mon.Experience));
+            Assert.Equal(OriginHeartGoldData.ExperienceAt(mon.Species, level), mon.Experience);
+            Assert.Equal(OriginHeartGoldData.ComputeStats(mon.Species, mon.Form, level, mon.Nature, ivs, evs), mon.PartyStats);
+            // The damage it had taken carries over to the new maximum HP, as on a level-up.
+            if (before.CurrentHp != 0)
+                Assert.Equal(before.PartyStats[0] - before.CurrentHp, mon.PartyStats[0] - mon.CurrentHp);
+            Assert.Equal(before.Pid, mon.Pid);
+            Assert.Equal(before.Moves, mon.Moves);
+            Assert.Equal(before.AbilityId, mon.AbilityId);
+            Assert.Equal(before.StatusCondition, mon.StatusCondition);
+
+            using var reopened = Open(written);
+            var detail = reopened.ReadEntity(-1, 0);
+            Assert.Equal(level, detail.Level);
+            Assert.Equal(ivs, detail.IVs);
+            Assert.Equal(evs, detail.EVs);
+            Assert.Equal(mon.PartyStats, detail.Stats);
+            Assert.True(reopened.Serialize().Span.SequenceEqual(written));
+        }
+    }
+
+    [Fact]
+    public void ABoxedLevelEditRewritesOnlyItsExperience()
+    {
+        if (Sample() is not { } bytes) return;
+        byte[] written;
+        using (var session = Open(bytes))
+        {
+            session.ApplyEdit(0, 9, new EntityEdit(Level: 50));
+            written = session.Serialize().ToArray();
+        }
+        var before = new OriginHeartGoldMon(bytes.AsSpan(StorageOffset + 9 * StoredSize, StoredSize));
+        var after = new OriginHeartGoldMon(written.AsSpan(StorageOffset + 9 * StoredSize, StoredSize));
+        Assert.Equal(OriginHeartGoldData.ExperienceAt(95, 50), after.Experience);
+        var plainBefore = before.Plain();
+        var plainAfter = after.Plain();
+        Assert.All(Enumerable.Range(0, StoredSize).Where(i => plainBefore[i] != plainAfter[i]),
+            i => Assert.True(i is >= 0x10 and < 0x14 or 6 or 7, $"record byte 0x{i:X} changed"));
+
+        using var reopened = Open(written);
+        var onix = reopened.ReadEntity(0, 9);
+        Assert.Equal(50, onix.Level);
+        Assert.Equal(OriginHeartGoldData.ComputeStats(95, 0, 50, onix.Nature, onix.IVs, onix.EVs), onix.Stats);
+    }
+
+    [Fact]
     public void PartyNicknameAndTrainerEditsRewriteOnlyTheGeneralBlock()
     {
         if (Sample() is not { } bytes) return;
@@ -360,13 +433,11 @@ public sealed class OriginHeartGoldTests
         if (Sample() is not { } bytes) return;
         using var session = Open(bytes);
         var onix = session.ReadEntity(0, 9);
-        Assert.Throws<NotSupportedException>(() => session.ApplyEdit(0, 9, new EntityEdit(Level: onix.Level + 1)));
         Assert.Throws<NotSupportedException>(() => session.ApplyEdit(0, 9, new EntityEdit(Move1: (int)Move.Tackle)));
         Assert.Throws<NotSupportedException>(() => session.ApplyEdit(0, 9, new EntityEdit(HeldItem: 1)));
         Assert.Throws<NotSupportedException>(() => session.ApplyEdit(0, 9, new EntityEdit(Ability: (int)Ability.RockHead)));
         Assert.Throws<NotSupportedException>(() => session.ApplyEdit(0, 9, new EntityEdit(Nickname: "Changed", Species: 1)));
         Assert.Throws<NotSupportedException>(() => session.ApplyEdit(0, 9, new EntityEdit(IsShiny: !onix.IsShiny)));
-        Assert.Throws<NotSupportedException>(() => session.ApplyEdit(-1, 0, new EntityEdit(IVs: [31, 31, 31, 31, 31, 31])));
         Assert.Throws<NotSupportedException>(() => session.ApplyPotentialEdit(0, 9, new PotentialEdit(AbilitySlot: 0)));
         Assert.Throws<NotSupportedException>(() => session.MoveSlot(0, 9, -1, 0));
         Assert.Throws<NotSupportedException>(() => session.MoveSlot(-1, 0, 1, 0));

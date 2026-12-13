@@ -142,13 +142,32 @@ internal sealed class OriginHeartGoldMon
     public bool IsShiny => (TrainerId ^ SecretId ^ (int)(Pid >> 16) ^ (int)(Pid & 0xFFFF)) < 8;
     public int Nature => (int)(Pid % 25);
 
-    // ── Party tail (computed by the game; never recomputed here) ──
+    // ── Party tail ──
     public int StatusCondition => Party ? (int)U32(0x88) : 0;
-    public int StoredLevel => Party ? _plain[0x8C] : 0;
-    public int CurrentHp => Party ? U16(0x8E) : 0;
+
+    public int StoredLevel
+    {
+        get => Party ? _plain[0x8C] : 0;
+        set => _plain[0x8C] = (byte)value;
+    }
+
+    public int CurrentHp
+    {
+        get => Party ? U16(0x8E) : 0;
+        set => BinaryPrimitives.WriteUInt16LittleEndian(_plain.AsSpan(0x8E), (ushort)value);
+    }
 
     /// <summary>Stored party stats in the app's order HP, Atk, Def, SpA, SpD, Spe.</summary>
-    public int[] PartyStats => Party ? [U16(0x90), U16(0x92), U16(0x94), U16(0x98), U16(0x9A), U16(0x96)] : [];
+    public int[] PartyStats
+    {
+        get => Party ? [U16(0x90), U16(0x92), U16(0x94), U16(0x98), U16(0x9A), U16(0x96)] : [];
+        set
+        {
+            int[] offsets = [0x90, 0x92, 0x94, 0x98, 0x9A, 0x96];
+            for (var i = 0; i < 6; i++)
+                BinaryPrimitives.WriteUInt16LittleEndian(_plain.AsSpan(offsets[i]), (ushort)value[i]);
+        }
+    }
 
     /// <summary>The decrypted record (a copy).</summary>
     public byte[] Plain() => _plain.ToArray();

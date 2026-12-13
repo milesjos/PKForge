@@ -85,6 +85,8 @@ internal static class OriginHeartGoldData
             ? info.Type1 == info.Type2 ? [info.Type1] : [info.Type1, info.Type2]
             : [0];
 
+    public static bool HasBaseStats(int species, int form) => Entry(species, form) is not null;
+
     public static BaseStats BaseStatsOf(int species, int form = 0) =>
         Entry(species, form) is { Base: var b }
             ? new BaseStats(b[0], b[1], b[2], b[3], b[4], b[5])
